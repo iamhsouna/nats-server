@@ -3971,7 +3971,15 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 			break
 		}
 		// no-op
-		if dseq <= o.adflr || sseq <= o.asflr {
+		if sseq <= o.asflr {
+			unlock()
+			// Return true to let caller respond back to the client.
+			return true
+		}
+		p, ok := o.pending[sseq]
+		if !ok {
+			delete(o.rdc, sseq)
+			o.removeFromRedeliverQueue(sseq)
 			unlock()
 			// Return true to let caller respond back to the client.
 			return true
@@ -3980,7 +3988,7 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 			needSignal = true
 		}
 		// Use the original deliver sequence from our pending record.
-		if p, ok := o.pending[sseq]; ok {
+		if p.Sequence > 0 {
 			dseq = p.Sequence
 		}
 		sgap := sseq - o.asflr

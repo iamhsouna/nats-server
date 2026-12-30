@@ -8698,6 +8698,143 @@ func TestJetStreamConsumerAckAllNakThenAckFloorMove(t *testing.T) {
 	}
 }
 
+func TestJetStreamConsumerAckAllLateAckAfterRemoval(t *testing.T) {
+	test := func(t *testing.T, replicas int, storage nats.StorageType, useMaxDeliver bool) {
+		var (
+			nc *nats.Conn
+			js nats.JetStreamContext
+			c  *cluster
+		)
+		if replicas == 1 {
+			s := RunBasicJetStreamServer(t)
+			defer s.Shutdown()
+			nc, js = jsClientConnect(t, s)
+		} else {
+			c = createJetStreamClusterExplicit(t, "R3S", 3)
+			defer c.shutdown()
+			nc, js = jsClientConnect(t, c.randomServer())
+		}
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:     "TEST",
+			Subjects: []string{"foo"},
+			Storage:  storage,
+			Replicas: replicas,
+		})
+		require_NoError(t, err)
+
+		for range 3 {
+			_, err = js.Publish("foo", []byte("OK"))
+			require_NoError(t, err)
+		}
+
+		opts := []nats.SubOpt{
+			nats.AckAll(),
+			nats.AckWait(300 * time.Millisecond),
+		}
+		if useMaxDeliver {
+			opts = append(opts, nats.MaxDeliver(2))
+		}
+		sub, err := js.PullSubscribe("foo", "CONSUMER", opts...)
+		require_NoError(t, err)
+		defer sub.Drain()
+
+		// Deliver sseq=1(dseq=1), sseq=2(dseq=2), sseq=3(dseq=3).
+		msgs, err := sub.Fetch(3)
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 3)
+
+		// Redeliver msg 2 (sseq=2, dseq=4, dc=2).
+		require_NoError(t, msgs[1].Nak())
+		rmsgs, err := sub.Fetch(1)
+		require_NoError(t, err)
+		require_Len(t, len(rmsgs), 1)
+		rmeta, err := rmsgs[0].Metadata()
+		require_NoError(t, err)
+		require_Equal(t, rmeta.Sequence.Stream, uint64(2))
+		require_Equal(t, rmeta.Sequence.Consumer, uint64(4))
+		require_Equal(t, rmeta.NumDelivered, uint64(2))
+
+		// Remove msg 2 from pending before acking the redelivered copy.
+		if useMaxDeliver {
+			checkFor(t, 3*time.Second, 50*time.Millisecond, func() error {
+				if err := msgs[0].InProgress(); err != nil {
+					return err
+				}
+				if err := msgs[2].InProgress(); err != nil {
+					return err
+				}
+				ci, err := sub.ConsumerInfo()
+				if err != nil {
+					return err
+				}
+				if ci.NumAckPending != 2 {
+					return fmt.Errorf("waiting for MaxDeliver removal: pending=%d", ci.NumAckPending)
+				}
+				return nil
+			})
+		} else {
+			require_NoError(t, js.DeleteMsg("TEST", 2))
+			checkFor(t, 2*time.Second, 25*time.Millisecond, func() error {
+				ci, err := sub.ConsumerInfo()
+				if err != nil {
+					return err
+				}
+				if ci.NumAckPending != 2 {
+					return fmt.Errorf("waiting for DeleteMsg removal: pending=%d", ci.NumAckPending)
+				}
+				return nil
+			})
+		}
+
+		// Late ack on already-removed redelivered msg 2 (dseq=4) must not advance the floor past msg 3 (dseq=3).
+		require_NoError(t, rmsgs[0].AckSync())
+		ci, err := sub.ConsumerInfo()
+		require_NoError(t, err)
+		require_Equal(t, ci.NumAckPending, 2)
+		require_Equal(t, ci.AckFloor.Consumer, uint64(0))
+		require_Equal(t, ci.AckFloor.Stream, uint64(0))
+
+		// Acking msg 3 (sseq=3, dseq=3) must acknowledge remaining pending messages and collapse the floor.
+		require_NoError(t, msgs[2].AckSync())
+		checkAckFloor := func() {
+			t.Helper()
+			ci, err = sub.ConsumerInfo()
+			require_NoError(t, err)
+			require_Equal(t, ci.AckFloor.Consumer, uint64(4))
+			require_Equal(t, ci.AckFloor.Stream, uint64(3))
+			require_Equal(t, ci.NumAckPending, 0)
+		}
+		checkAckFloor()
+
+		if c != nil {
+			cl := c.consumerLeader(globalAccountName, "TEST", "CONSUMER")
+			require_NoError(t, cl.JetStreamStepdownConsumer(globalAccountName, "TEST", "CONSUMER"))
+			c.waitOnConsumerLeader(globalAccountName, "TEST", "CONSUMER")
+			checkAckFloor()
+		}
+
+		// Nothing must be redelivered.
+		_, err = sub.Fetch(1, nats.MaxWait(600*time.Millisecond))
+		require_Error(t, err, nats.ErrTimeout)
+	}
+
+	for _, useMaxDeliver := range []bool{false, true} {
+		mode := "DeleteMsg"
+		if useMaxDeliver {
+			mode = "MaxDeliver"
+		}
+		for _, replicas := range []int{1, 3} {
+			for _, storage := range []nats.StorageType{nats.FileStorage, nats.MemoryStorage} {
+				t.Run(fmt.Sprintf("%s/R%d/%s", mode, replicas, storage), func(t *testing.T) {
+					test(t, replicas, storage, useMaxDeliver)
+				})
+			}
+		}
+	}
+}
+
 func TestJetStreamConsumerPauseViaConfig(t *testing.T) {
 	s := RunBasicJetStreamServer(t)
 	defer s.Shutdown()
